@@ -30,6 +30,9 @@ namespace DoubaoBookmarkTool
         public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
+        public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref uint pvParam, uint fWinIni);
+
+        [DllImport("user32.dll")]
         public static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -250,6 +253,74 @@ namespace DoubaoBookmarkTool
         public ScrollSnapshot Scroll { get; set; }
         public string Preview { get; set; }
         public string CreatedAt { get; set; }
+        public string Id { get; set; }
+        public override string ToString()
+        {
+            string p = string.IsNullOrEmpty(this.Preview) ? (this.SelectedText ?? "") : this.Preview;
+            if (p.Length > 24) p = p.Substring(0, 24);
+            return p;
+        }
+    }
+
+    public static class BookmarkStore
+    {
+        private static readonly object Sync = new object();
+        public const int MaxItems = 20;
+
+        public static string StorePath
+        {
+            get
+            {
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DoubaoBookmarkHelper", "bookmarks.json");
+            }
+        }
+
+        public static List<BookmarkData> Load()
+        {
+            lock (Sync)
+            {
+                try
+                {
+                    string p = StorePath;
+                    if (!File.Exists(p)) return new List<BookmarkData>();
+                    string json = File.ReadAllText(p, Encoding.UTF8);
+                    if (string.IsNullOrWhiteSpace(json)) return new List<BookmarkData>();
+                    List<BookmarkData> list = new JavaScriptSerializer().Deserialize<List<BookmarkData>>(json);
+                    if (list == null) return new List<BookmarkData>();
+                    List<BookmarkData> valid = new List<BookmarkData>();
+                    foreach (BookmarkData b in list)
+                    {
+                        if (b != null && !string.IsNullOrWhiteSpace(b.SelectedText))
+                        {
+                            if (string.IsNullOrEmpty(b.Id)) b.Id = Guid.NewGuid().ToString("N");
+                            if (b.Candidates == null || b.Candidates.Count == 0) b.Candidates = new List<string> { b.SelectedText };
+                            valid.Add(b);
+                        }
+                    }
+                    return valid;
+                }
+                catch { return new List<BookmarkData>(); }
+            }
+        }
+
+        public static void Save(List<BookmarkData> list)
+        {
+            lock (Sync)
+            {
+                try
+                {
+                    string p = StorePath;
+                    string dir = Path.GetDirectoryName(p);
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    string tmp = p + ".tmp";
+                    string json = new JavaScriptSerializer().Serialize(list ?? new List<BookmarkData>());
+                    File.WriteAllText(tmp, json, Encoding.UTF8);
+                    if (File.Exists(p)) File.Delete(p);
+                    File.Move(tmp, p);
+                }
+                catch { }
+            }
+        }
     }
 
     public class JumpResult
@@ -880,11 +951,6 @@ namespace DoubaoBookmarkTool
             public System.Windows.Rect Rect;
         }
 
-        private class DfsNode
-        {
-            public AutomationElement El;
-            public int Depth;
-        }
 
         private static string NormalizeKey(string s)
         {
@@ -1182,7 +1248,6 @@ namespace DoubaoBookmarkTool
                 return null;
             }
 
-            // Cheap fallback only for apps that expose no TextPattern at all.
             if (owners.Count == 0)
             {
                 return FindVisibleNamedFast(root, hwnd, BuildShortKeys(data.SelectedText), out offscreenHint);
@@ -1377,6 +1442,17 @@ namespace DoubaoBookmarkTool
             }
 
             IntPtr hwnd = new IntPtr(data.TargetHandle);
+            bool hwndOk = hwnd != IntPtr.Zero && Native.IsWindow(hwnd) && hwnd != widgetHwnd;
+            if (!hwndOk && widgetHwnd != IntPtr.Zero)
+            {
+                IntPtr alt = Native.PickDefaultTarget();
+                if (alt != IntPtr.Zero && alt != widgetHwnd && Native.IsWindow(alt) && Native.IsLikelyDoubaoWindow(alt))
+                {
+                    hwnd = alt;
+                    data.TargetHandle = hwnd.ToInt64();
+                    data.Scroll = new ScrollSnapshot { Valid = false };
+                }
+            }
             if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd) || hwnd == widgetHwnd)
             {
                 res.Success = false;
@@ -1425,6 +1501,7 @@ namespace DoubaoBookmarkTool
             int totalSteps = 0;
             int directionSwitches = 0;
             string switchLog = "";
+            int stepDelta = 360;
 
             if (hit == null)
             {
@@ -1432,20 +1509,37 @@ namespace DoubaoBookmarkTool
                 if (offHint != null && offHint.Rect.Height > 0 && offHint.Rect.Top > wt + wh * 1.2)
                     dir = -1;
 
+                uint wheelLines = 3;
+                try { Native.SystemParametersInfo(0x0068, 0, ref wheelLines, 0); } catch { }
+                stepDelta = 360;
+                if (wheelLines == 0 || wheelLines >= 40)
+                {
+                    stepDelta = 120;
+                }
+                else
+                {
+                    int l = (int)wheelLines;
+                    if (l < 1) l = 3;
+                    int notches = (int)Math.Round(10.0 / l);
+                    if (notches < 1) notches = 1;
+                    if (notches > 4) notches = 4;
+                    stepDelta = 120 * notches;
+                }
+
                 int stillCount = 0;
                 long lastProg = -1000;
+                byte[] baseStrip = CaptureStrip(hwnd);
+                int stepsSinceStrip = 0;
 
-                while (hit == null && totalSteps < 130 && sw.ElapsedMilliseconds < 18000)
+                while (hit == null && totalSteps < 320 && sw.ElapsedMilliseconds < 18000)
                 {
                     totalSteps++;
                     Native.POINT pt = wheelPoints[pointIdx % wheelPoints.Count];
                     Native.SetCursorPos(pt.X, pt.Y);
-                    Thread.Sleep(20);
 
-                    byte[] before = CaptureStrip(hwnd);
-                    int delta = dir > 0 ? 1080 : -1080;
+                    int delta = dir > 0 ? stepDelta : -stepDelta;
                     Native.mouse_event(0x0800, 0, 0, delta, UIntPtr.Zero);
-                    Thread.Sleep(105);
+                    Thread.Sleep(45);
 
                     hit = FindVisibleTarget(root, hwnd, data, owners, findKeys, out offHint, out ownersBroken);
                     if (hit != null) break;
@@ -1456,25 +1550,32 @@ namespace DoubaoBookmarkTool
                         ownersBroken = false;
                     }
 
-                    byte[] after = CaptureStrip(hwnd);
-                    if (IsStripUnchanged(before, after)) stillCount++;
-                    else stillCount = 0;
-
-                    if (stillCount >= 4)
+                    stepsSinceStrip++;
+                    if (stepsSinceStrip >= 3)
                     {
-                        if (directionSwitches >= 2) break;
-                        directionSwitches++;
-                        switchLog += "sw@" + totalSteps + "(" + dir + ">-" + dir + ");";
-                        dir = -dir;
-                        pointIdx = 0;
-                        stillCount = 0;
+                        stepsSinceStrip = 0;
+                        byte[] curStrip = CaptureStrip(hwnd);
+                        if (IsStripUnchanged(baseStrip, curStrip)) stillCount++;
+                        else stillCount = 0;
+                        baseStrip = curStrip;
+
+                        if (stillCount >= 3)
+                        {
+                            if (directionSwitches >= 2) break;
+                            directionSwitches++;
+                            switchLog += "sw@" + totalSteps + "(" + dir + ">-" + dir + ");";
+                            dir = -dir;
+                            pointIdx = 0;
+                            stillCount = 0;
+                            baseStrip = CaptureStrip(hwnd);
+                        }
                     }
 
                     long now = sw.ElapsedMilliseconds;
                     if (progress != null && now - lastProg >= 450)
                     {
                         lastProg = now;
-                        int approxScreens = Math.Max(1, (int)Math.Round(totalSteps * 0.5));
+                        int approxScreens = Math.Max(1, (int)Math.Round(totalSteps * stepDelta / 1500.0));
                         progress("正在快速翻找定位… 已翻约 " + approxScreens + " 屏");
                     }
                 }
@@ -1503,6 +1604,7 @@ namespace DoubaoBookmarkTool
                         if (hit.Rect.Top < wt + 32 || hit.Rect.Bottom > wt + wh * 0.78)
                             hit = PositionComfortably(root, hwnd, data, owners, findKeys, hit, wheelPoints, ref pointIdx);
                     }
+
                 }
 
                 if (hit != null)
@@ -1521,7 +1623,7 @@ namespace DoubaoBookmarkTool
                     res.FoundText = true;
                     res.Highlighted = selectedOk;
                     res.Message = selectedOk ? "已跳回定位" : "已回到定位，看亮框";
-                    res.Detail = "sweep_verified select=" + selectedOk + " steps=" + totalSteps + " switches=" + directionSwitches + " " + switchLog + "ms=" + sw.ElapsedMilliseconds;
+                    res.Detail = "sweep_verified select=" + selectedOk + " steps=" + totalSteps + " switches=" + directionSwitches + " " + switchLog + "stepDelta=" + stepDelta + " ms=" + sw.ElapsedMilliseconds;
                     LogLine(res.Detail + " preview=" + data.Preview);
                     RestoreCursorIfNeeded(origCursor, gotCursor, widgetHwnd, wheelPoints);
                     return res;
@@ -1610,7 +1712,11 @@ namespace DoubaoBookmarkTool
         private Button btnRebind;
         private CheckBox chkLockDoubao;
         private Button btnClose;
+        private ComboBox cmbBookmarks;
+        private Button btnDeleteBookmark;
         private System.Windows.Forms.Timer timer;
+        private List<BookmarkData> _bookmarks = new List<BookmarkData>();
+        private bool _suppressComboEvent = false;
 
         private IntPtr _targetHwnd = IntPtr.Zero;
         private string _liveSelText = "";
@@ -1626,6 +1732,7 @@ namespace DoubaoBookmarkTool
         public BookmarkForm()
         {
             BuildUi();
+            LoadBookmarksFromDisk();
             IntPtr defaultTarget = Native.PickDefaultTarget();
             if (defaultTarget != IntPtr.Zero) SetTarget(defaultTarget);
             timer = new System.Windows.Forms.Timer();
@@ -1645,7 +1752,7 @@ namespace DoubaoBookmarkTool
             this.ShowInTaskbar = true;
             this.StartPosition = FormStartPosition.Manual;
             this.Width = 402;
-            this.Height = 204;
+            this.Height = 246;
             this.TopMost = true;
             this.BackColor = Color.FromArgb(248, 250, 253);
             this.Font = new Font("Microsoft YaHei UI", 9F);
@@ -1653,7 +1760,7 @@ namespace DoubaoBookmarkTool
             this.Location = new Point(wa.Right - this.Width - 26, wa.Top + 70);
 
             lblTitle = new Label();
-            lblTitle.Text = "定位小助手   （选中文字后按 F8）";
+            lblTitle.Text = "定位小助手（可存多个书签）";
             lblTitle.Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
             lblTitle.ForeColor = Color.FromArgb(31, 41, 55);
             lblTitle.Location = new Point(12, 8);
@@ -1675,26 +1782,39 @@ namespace DoubaoBookmarkTool
             this.Controls.Add(btnClose);
 
             lblTarget = new Label();
-            lblTarget.Location = new Point(12, 34);
+            lblTarget.Location = new Point(12, 32);
             lblTarget.Size = new Size(360, 21);
             lblTarget.ForeColor = Color.FromArgb(75, 85, 99);
             lblTarget.Text = "目标窗口：未找到豆包窗口";
             this.Controls.Add(lblTarget);
 
             lblStatus = new Label();
-            lblStatus.Location = new Point(12, 56);
-            lblStatus.Size = new Size(362, 34);
+            lblStatus.Location = new Point(12, 53);
+            lblStatus.Size = new Size(370, 32);
             lblStatus.ForeColor = Color.FromArgb(17, 24, 39);
-            lblStatus.Text = "选中一段话，按 F8 或点下面“记住选中”";
+            lblStatus.Text = "选中一段话，按 F8 新增一个定位";
             this.Controls.Add(lblStatus);
 
-            btnBookmark = MakeButton("记住选中 (F8)", new Point(12, 94), new Size(124, 34), Color.FromArgb(37, 99, 235), Color.White);
+            cmbBookmarks = new ComboBox();
+            cmbBookmarks.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbBookmarks.Location = new Point(12, 89);
+            cmbBookmarks.Size = new Size(312, 26);
+            cmbBookmarks.DropDownHeight = 260;
+            cmbBookmarks.Font = new Font("Microsoft YaHei UI", 9F);
+            cmbBookmarks.Format += OnComboFormat;
+            cmbBookmarks.SelectedIndexChanged += OnComboSelectionChanged;
+            this.Controls.Add(cmbBookmarks);
+
+            btnDeleteBookmark = MakeButton("删除", new Point(330, 89), new Size(54, 26), Color.FromArgb(229, 231, 235), Color.FromArgb(55, 65, 81));
+            btnDeleteBookmark.Click += delegate { DeleteSelectedBookmark(); };
+
+            btnBookmark = MakeButton("记住选中 (F8)", new Point(12, 123), new Size(124, 34), Color.FromArgb(37, 99, 235), Color.White);
             btnBookmark.Click += delegate { StartBookmark(true); };
 
-            btnJump = MakeButton("回到定位 (F9)", new Point(142, 94), new Size(124, 34), Color.FromArgb(16, 185, 129), Color.White);
+            btnJump = MakeButton("回到定位 (F9)", new Point(142, 123), new Size(124, 34), Color.FromArgb(16, 185, 129), Color.White);
             btnJump.Click += delegate { StartJump(); };
 
-            btnRebind = MakeButton("重找豆包", new Point(272, 94), new Size(102, 34), Color.FromArgb(229, 231, 235), Color.FromArgb(31, 41, 55));
+            btnRebind = MakeButton("重找豆包", new Point(272, 123), new Size(102, 34), Color.FromArgb(229, 231, 235), Color.FromArgb(31, 41, 55));
             btnRebind.Click += delegate
             {
                 IntPtr h = Native.PickDefaultTarget();
@@ -1710,8 +1830,8 @@ namespace DoubaoBookmarkTool
             };
 
             chkLockDoubao = new CheckBox();
-            chkLockDoubao.Text = "只跟随豆包窗口（按钮可拖动位置）";
-            chkLockDoubao.Location = new Point(14, 132);
+            chkLockDoubao.Text = "只跟随豆包窗口（按住标题文字可拖动）";
+            chkLockDoubao.Location = new Point(14, 164);
             chkLockDoubao.Size = new Size(350, 22);
             chkLockDoubao.Checked = true;
             chkLockDoubao.ForeColor = Color.FromArgb(107, 114, 128);
@@ -1814,13 +1934,10 @@ namespace DoubaoBookmarkTool
                 }
             }
 
-            if (_targetHwnd != IntPtr.Zero && (!Native.IsWindow(_targetHwnd) || _tickCount % 6 == 0))
+            if (_targetHwnd == IntPtr.Zero || !Native.IsWindow(_targetHwnd))
             {
                 IntPtr h = Native.PickDefaultTarget();
-                if (h != IntPtr.Zero && (chkLockDoubao.Checked || _targetHwnd == IntPtr.Zero || !Native.IsWindow(_targetHwnd)))
-                {
-                    SetTarget(h);
-                }
+                if (h != IntPtr.Zero) SetTarget(h);
             }
 
             // Cache live selection while user is still in target app so clicking our button never loses selection.
@@ -1860,6 +1977,132 @@ namespace DoubaoBookmarkTool
                     }
                 });
             }
+        }
+
+        private void LoadBookmarksFromDisk()
+        {
+            _bookmarks = BookmarkStore.Load();
+            RefreshBookmarkCombo(_bookmarks.Count > 0 ? _bookmarks[0].Id : null);
+            if (_bookmarks.Count > 0)
+            {
+                lblStatus.ForeColor = Color.FromArgb(5, 122, 85);
+                lblStatus.Text = "已恢复上次保存的 " + _bookmarks.Count + " 个定位，选中后按 F9 即可跳回";
+            }
+        }
+
+        private static string FormatBookmarkItem(BookmarkData b)
+        {
+            if (b == null) return "";
+            string p = string.IsNullOrEmpty(b.Preview) ? b.SelectedText : b.Preview;
+            if (string.IsNullOrEmpty(p)) p = "";
+            p = p.Replace("\r", " ").Replace("\n", " ");
+            if (p.Length > 22) p = p.Substring(0, 22);
+            string timePart = "";
+            DateTime dt;
+            if (DateTime.TryParse(b.CreatedAt, out dt)) timePart = dt.ToString("HH:mm") + " ";
+            return timePart + p;
+        }
+
+        private void RefreshBookmarkCombo(string selectId)
+        {
+            _suppressComboEvent = true;
+            try
+            {
+                cmbBookmarks.BeginUpdate();
+                cmbBookmarks.Items.Clear();
+                for (int i = 0; i < _bookmarks.Count; i++)
+                {
+                    if (string.IsNullOrEmpty(_bookmarks[i].Id)) _bookmarks[i].Id = Guid.NewGuid().ToString("N");
+                    cmbBookmarks.Items.Add(_bookmarks[i]);
+                }
+                int idx = 0;
+                if (!string.IsNullOrEmpty(selectId))
+                {
+                    for (int i = 0; i < _bookmarks.Count; i++)
+                    {
+                        if (_bookmarks[i].Id == selectId) { idx = i; break; }
+                    }
+                }
+                if (cmbBookmarks.Items.Count > 0)
+                {
+                    cmbBookmarks.SelectedIndex = idx;
+                    _bookmark = _bookmarks[idx];
+                }
+                else
+                {
+                    _bookmark = null;
+                }
+                cmbBookmarks.EndUpdate();
+            }
+            finally { _suppressComboEvent = false; }
+        }
+
+        private void OnComboFormat(object sender, ListControlConvertEventArgs e)
+        {
+            BookmarkData b = e.ListItem as BookmarkData;
+            if (b == null) return;
+            int ord = 0;
+            for (int i = 0; i < _bookmarks.Count; i++) if (object.ReferenceEquals(_bookmarks[i], b)) { ord = i + 1; break; }
+            e.Value = "#" + ord + "  " + FormatBookmarkItem(b);
+        }
+
+        private void OnComboSelectionChanged(object sender, EventArgs e)
+        {
+            if (_suppressComboEvent) return;
+            int idx = cmbBookmarks.SelectedIndex;
+            if (idx >= 0 && idx < _bookmarks.Count)
+            {
+                _bookmark = _bookmarks[idx];
+                lblStatus.ForeColor = Color.FromArgb(37, 99, 235);
+                lblStatus.Text = "当前选中 #" + (idx + 1) + "（共 " + _bookmarks.Count + " 个）：" + _bookmark.Preview;
+            }
+            else
+            {
+                _bookmark = null;
+            }
+        }
+
+        private void AddBookmarkToList(BookmarkData data)
+        {
+            if (string.IsNullOrEmpty(data.Id)) data.Id = Guid.NewGuid().ToString("N");
+            for (int i = _bookmarks.Count - 1; i >= 0; i--)
+            {
+                BookmarkData old = _bookmarks[i];
+                if (old != null && old.TargetHandle == data.TargetHandle && old.SelectedText == data.SelectedText)
+                {
+                    _bookmarks.RemoveAt(i);
+                }
+            }
+            _bookmarks.Insert(0, data);
+            while (_bookmarks.Count > BookmarkStore.MaxItems) _bookmarks.RemoveAt(_bookmarks.Count - 1);
+            BookmarkStore.Save(_bookmarks);
+            RefreshBookmarkCombo(data.Id);
+            lblStatus.ForeColor = Color.FromArgb(5, 122, 85);
+            lblStatus.Text = "已记住（共 " + _bookmarks.Count + " 个定位）" + data.Preview;
+        }
+
+        private void DeleteSelectedBookmark()
+        {
+            if (_bookmark == null || _bookmarks.Count == 0)
+            {
+                lblStatus.ForeColor = Color.FromArgb(107, 114, 128);
+                lblStatus.Text = "现在没有可删除的定位";
+                return;
+            }
+            int oldIndex = cmbBookmarks.SelectedIndex;
+            if (oldIndex < 0) oldIndex = 0;
+            string oldId = _bookmark.Id;
+            _bookmarks.RemoveAll(delegate(BookmarkData b) { return b != null && b.Id == oldId; });
+            BookmarkStore.Save(_bookmarks);
+            string nextId = null;
+            if (_bookmarks.Count > 0)
+            {
+                int nextIdx = Math.Min(oldIndex, _bookmarks.Count - 1);
+                nextId = _bookmarks[nextIdx].Id;
+            }
+            RefreshBookmarkCombo(nextId);
+            lblStatus.ForeColor = Color.FromArgb(75, 85, 99);
+            lblStatus.Text = "已删除该定位，剩余 " + _bookmarks.Count + " 个";
         }
 
         private void StartBookmark(bool fromButtonClick)
@@ -1909,10 +2152,8 @@ namespace DoubaoBookmarkTool
                         Thread.VolatileWrite(ref _bookmarkBusy, 0);
                         if (data != null && !string.IsNullOrWhiteSpace(data.SelectedText))
                         {
-                            _bookmark = data;
-                            lblStatus.ForeColor = Color.FromArgb(5, 122, 85);
-                            lblStatus.Text = "已记住（" + data.SelectedText.Length + "字）：" + data.Preview;
-                            Engine.LogLine("bookmark saved len=" + data.SelectedText.Length + " scrollValid=" + data.Scroll.Valid);
+                            AddBookmarkToList(data);
+                            Engine.LogLine("bookmark saved len=" + data.SelectedText.Length + " count=" + _bookmarks.Count + " scrollValid=" + (data.Scroll != null && data.Scroll.Valid));
                         }
                         else
                         {
@@ -1927,10 +2168,14 @@ namespace DoubaoBookmarkTool
 
         private void StartJump()
         {
+            if (cmbBookmarks.SelectedIndex >= 0 && cmbBookmarks.SelectedIndex < _bookmarks.Count)
+            {
+                _bookmark = _bookmarks[cmbBookmarks.SelectedIndex];
+            }
             if (_bookmark == null)
             {
                 lblStatus.ForeColor = Color.FromArgb(185, 28, 28);
-                lblStatus.Text = "还没记住位置：先选中文字按 F8";
+                lblStatus.Text = "还没有定位：选中文字按 F8 新增一个";
                 return;
             }
             if (Thread.VolatileRead(ref _jumpBusy) == 1) return;
