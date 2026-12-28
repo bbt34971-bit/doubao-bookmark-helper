@@ -1,3 +1,4 @@
+﻿// 豆包定位小助手 v1.1.1
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -108,6 +109,39 @@ namespace DoubaoBookmarkTool
             public int Bottom;
         }
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        // 任务栏/任务切换器短暂抢到前台时，不算用户离开了豆包。
+        public static bool IsShellWindow(IntPtr hwnd)
+        {
+            StringBuilder sb = new StringBuilder(128);
+            GetClassName(hwnd, sb, sb.Capacity);
+            string c = sb.ToString();
+            return c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" || c == "NotifyIconOverflowWindow" || c == "TaskListThumbnailWnd"
+                || c == "MultitaskingViewFrame" || c == "XamlExplorerHostIslandWindow" || c == "ForegroundStaging";
+        }
+
+        public static bool IsDoubaoProcess(int pid)
+        {
+            if (pid <= 0 || pid == Process.GetCurrentProcess().Id) return false;
+            try
+            {
+                using (Process p = Process.GetProcessById(pid))
+                {
+                    string n = p.ProcessName;
+                    return n.StartsWith("doubao", StringComparison.OrdinalIgnoreCase) && n.IndexOf("bookmark", StringComparison.OrdinalIgnoreCase) < 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        // 句柄仍存在，且“现在”拥有它的进程仍是豆包（防 HWND 复用）。
+        public static bool IsDoubaoWindow(IntPtr hwnd)
+        {
+            return hwnd != IntPtr.Zero && IsWindow(hwnd) && IsDoubaoProcess(GetPid(hwnd));
+        }
+
         public static string GetTitle(IntPtr hwnd)
         {
             try
@@ -159,34 +193,18 @@ namespace DoubaoBookmarkTool
         public static List<IntPtr> FindDoubaoWindows()
         {
             List<IntPtr> result = new List<IntPtr>();
-            int ownPid = Process.GetCurrentProcess().Id;
             EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
             {
                 try
                 {
                     if (!IsWindowVisible(hWnd)) return true;
-                    int pid = GetPid(hWnd);
-                    if (pid == ownPid) return true;
-                    string title = GetTitle(hWnd);
-                    if (title.IndexOf("定位小助手", StringComparison.Ordinal) >= 0) return true;
                     RECT rc;
                     GetWindowRect(hWnd, out rc);
                     int w = rc.Right - rc.Left;
                     int h = rc.Bottom - rc.Top;
                     if (w < 500 || h < 350) return true;
 
-                    bool isDoubao = false;
-                    if (title.IndexOf("豆包", StringComparison.OrdinalIgnoreCase) >= 0) isDoubao = true;
-                    if (!isDoubao)
-                    {
-                        try
-                        {
-                            string pn = Process.GetProcessById(pid).ProcessName;
-                            if (pn.IndexOf("doubao", StringComparison.OrdinalIgnoreCase) >= 0) isDoubao = true;
-                        }
-                        catch { }
-                    }
-                    if (isDoubao) result.Add(hWnd);
+                    if (IsDoubaoWindow(hWnd)) result.Add(hWnd);
                 }
                 catch { }
                 return true;
@@ -194,28 +212,10 @@ namespace DoubaoBookmarkTool
             return result;
         }
 
-        public static bool IsLikelyDoubaoWindow(IntPtr hwnd)
-        {
-            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
-            int ownPid = Process.GetCurrentProcess().Id;
-            int pid = GetPid(hwnd);
-            if (pid == ownPid) return false;
-            string title = GetTitle(hwnd);
-            if (title.IndexOf("定位小助手", StringComparison.Ordinal) >= 0) return false;
-            if (title.IndexOf("豆包", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            try
-            {
-                string pn = Process.GetProcessById(pid).ProcessName;
-                if (pn.IndexOf("doubao", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            }
-            catch { }
-            return false;
-        }
-
         public static IntPtr PickDefaultTarget()
         {
             IntPtr fg = GetForegroundWindow();
-            if (fg != IntPtr.Zero && IsLikelyDoubaoWindow(fg)) return fg;
+            if (fg != IntPtr.Zero && IsDoubaoWindow(fg)) return fg;
             List<IntPtr> list = FindDoubaoWindows();
             IntPtr best = IntPtr.Zero;
             long bestArea = 0;
@@ -249,11 +249,23 @@ namespace DoubaoBookmarkTool
         public int TargetProcessId { get; set; }
         public string TargetWindowTitle { get; set; }
         public string SelectedText { get; set; }
+        public string NormalizedText { get; set; }
+        public string HeadAnchor { get; set; }
+        public string TailAnchor { get; set; }
+        public string ContextBefore { get; set; }
+        public string ContextAfter { get; set; }
         public List<string> Candidates { get; set; }
         public ScrollSnapshot Scroll { get; set; }
         public string Preview { get; set; }
         public string CreatedAt { get; set; }
         public string Id { get; set; }
+        public void FillAnchors()
+        {
+            string n = Engine.Norm(this.SelectedText);
+            this.NormalizedText = n;
+            this.HeadAnchor = n.Length <= 13 ? n : n.Substring(0, 13);
+            this.TailAnchor = n.Length <= 13 ? n : n.Substring(n.Length - 13);
+        }
         public override string ToString()
         {
             string p = string.IsNullOrEmpty(this.Preview) ? (this.SelectedText ?? "") : this.Preview;
@@ -275,50 +287,93 @@ namespace DoubaoBookmarkTool
             }
         }
 
+        public static string LoadWarning = "";
+        private static bool _blockSave = false;
+
+        private static List<BookmarkData> ReadFile(string path)
+        {
+            string json = File.ReadAllText(path, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(json)) throw new InvalidDataException("文件为空");
+            List<BookmarkData> list = new JavaScriptSerializer().Deserialize<List<BookmarkData>>(json);
+            if (list == null) throw new InvalidDataException("内容无法解析");
+            List<BookmarkData> valid = new List<BookmarkData>();
+            foreach (BookmarkData b in list)
+            {
+                if (b == null || string.IsNullOrWhiteSpace(b.SelectedText)) continue;
+                if (string.IsNullOrEmpty(b.Id)) b.Id = Guid.NewGuid().ToString("N");
+                if (b.Candidates == null || b.Candidates.Count == 0) b.Candidates = new List<string> { b.SelectedText };
+                b.FillAnchors();
+                valid.Add(b);
+            }
+            return valid;
+        }
+
         public static List<BookmarkData> Load()
         {
             lock (Sync)
             {
-                try
+                string p = StorePath;
+                string bak = p + ".bak";
+                if (!File.Exists(p) && !File.Exists(bak)) return new List<BookmarkData>();
+                try { return ReadFile(p); }
+                catch (Exception ex)
                 {
-                    string p = StorePath;
-                    if (!File.Exists(p)) return new List<BookmarkData>();
-                    string json = File.ReadAllText(p, Encoding.UTF8);
-                    if (string.IsNullOrWhiteSpace(json)) return new List<BookmarkData>();
-                    List<BookmarkData> list = new JavaScriptSerializer().Deserialize<List<BookmarkData>>(json);
-                    if (list == null) return new List<BookmarkData>();
-                    List<BookmarkData> valid = new List<BookmarkData>();
-                    foreach (BookmarkData b in list)
+                    // 损坏的原文件先留底，避免下一次保存把它覆盖掉。
+                    try
                     {
-                        if (b != null && !string.IsNullOrWhiteSpace(b.SelectedText))
-                        {
-                            if (string.IsNullOrEmpty(b.Id)) b.Id = Guid.NewGuid().ToString("N");
-                            if (b.Candidates == null || b.Candidates.Count == 0) b.Candidates = new List<string> { b.SelectedText };
-                            valid.Add(b);
-                        }
+                        if (File.Exists(p)) File.Copy(p, p + ".corrupt-" + DateTime.Now.ToString("yyyyMMddHHmmss"), true);
+                        LoadWarning = "书签文件读取异常（原文件已留底）：" + ex.Message;
                     }
-                    return valid;
+                    catch
+                    {
+                        _blockSave = true;
+                        LoadWarning = "书签文件读不了，已暂停写入以免覆盖：" + ex.Message;
+                    }
+                    try { return ReadFile(bak); }
+                    catch { return new List<BookmarkData>(); }
                 }
-                catch { return new List<BookmarkData>(); }
             }
         }
 
-        public static void Save(List<BookmarkData> list)
+        // 写临时文件 -> 回读校验 -> 原子替换。只有全部成功才返回 true。
+        public static bool Save(List<BookmarkData> list, out string error)
         {
             lock (Sync)
             {
+                error = "";
+                if (_blockSave) { error = "原书签文件无法读取，请检查后重启小助手"; return false; }
+                string tmp = null;
                 try
                 {
                     string p = StorePath;
-                    string dir = Path.GetDirectoryName(p);
-                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                    string tmp = p + ".tmp";
-                    string json = new JavaScriptSerializer().Serialize(list ?? new List<BookmarkData>());
-                    File.WriteAllText(tmp, json, Encoding.UTF8);
-                    if (File.Exists(p)) File.Delete(p);
-                    File.Move(tmp, p);
+                    Directory.CreateDirectory(Path.GetDirectoryName(p));
+                    tmp = p + ".tmp";
+                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    string json = ser.Serialize(list);
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(json);
+                    using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        fs.Write(bytes, 0, bytes.Length);
+                        fs.Flush(true);
+                    }
+                    string back = File.ReadAllText(tmp, Encoding.UTF8);
+                    List<BookmarkData> check = ser.Deserialize<List<BookmarkData>>(back);
+                    if (back != json || check == null || check.Count != list.Count) throw new InvalidDataException("临时文件校验不通过");
+                    if (File.Exists(p)) File.Replace(tmp, p, p + ".bak", true);
+                    else File.Move(tmp, p);
+                    return true;
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    Engine.LogLine("save failed: " + ex.ToString());
+                    return false;
+                }
+                finally
+                {
+                    try { if (tmp != null && File.Exists(tmp)) File.Delete(tmp); }
+                    catch { }
+                }
             }
         }
     }
@@ -376,8 +431,47 @@ namespace DoubaoBookmarkTool
             return s.Trim();
         }
 
-        private static string GetSelectionFromPatternOwner(AutomationElement el)
+        internal static string Norm(string s)
         {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = new StringBuilder(s.Length);
+            foreach (char ch in s)
+            {
+                char c = ch;
+                if (char.IsWhiteSpace(c) || char.IsControl(c)) continue;
+                if (char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format) continue;
+                if (c == '\uFFFC' || c == '\uFFFD' || c == '•' || c == '●' || c == '◦' || c == '▪') continue;
+                if (c == '“' || c == '”') c = '"';
+                if (c == '‘' || c == '’') c = '\'';
+                sb.Append(char.ToLowerInvariant(c));
+            }
+            return sb.ToString();
+        }
+
+        private static string ContextOf(TextPatternRange sel, bool before)
+        {
+            try
+            {
+                TextPatternRange r = sel.Clone();
+                if (before)
+                {
+                    r.MoveEndpointByRange(TextPatternRangeEndpoint.End, sel, TextPatternRangeEndpoint.Start);
+                    r.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -8);
+                }
+                else
+                {
+                    r.MoveEndpointByRange(TextPatternRangeEndpoint.Start, sel, TextPatternRangeEndpoint.End);
+                    r.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 8);
+                }
+                return Norm(SafeGetText(r, 40));
+            }
+            catch { return ""; }
+        }
+
+        private static string GetSelectionFromPatternOwner(AutomationElement el, out string before, out string after)
+        {
+            before = "";
+            after = "";
             try
             {
                 object obj;
@@ -389,10 +483,12 @@ namespace DoubaoBookmarkTool
                 int count = Math.Min(ranges.Length, 20);
                 for (int i = 0; i < count; i++)
                 {
-                    string t = SafeGetText(ranges[i], 4000);
+                    string t = SafeGetText(ranges[i], 8000);
                     if (!string.IsNullOrEmpty(t)) sb.Append(t);
-                    if (sb.Length > 4000) break;
+                    if (sb.Length > 8000) break;
                 }
+                before = ContextOf(ranges[0], true);
+                after = ContextOf(ranges[count - 1], false);
                 return NormalizeSelection(sb.ToString());
             }
             catch
@@ -484,38 +580,47 @@ namespace DoubaoBookmarkTool
 
         public static string SampleSelection(IntPtr hwnd)
         {
-            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return "";
+            string b, a;
+            return SampleSelection(hwnd, out b, out a);
+        }
+
+        public static string SampleSelection(IntPtr hwnd, out string before, out string after)
+        {
+            before = "";
+            after = "";
+            if (!Native.IsDoubaoWindow(hwnd)) return "";
             try
             {
                 AutomationElement root = AutomationElement.FromHandle(hwnd);
-                System.Windows.Rect rootRect = root.Current.BoundingRectangle;
                 try
                 {
-                    AutomationElement focused = AutomationElement.FocusedElement;
-                    AutomationElement cur = focused;
-                    int steps = 0;
-                    while (cur != null && steps < 10)
+                    // 焦点链上的选区，只有向上能走到目标窗口本身时才采用。
+                    AutomationElement cur = AutomationElement.FocusedElement;
+                    string found = "", fb = "", fa = "";
+                    for (int steps = 0; cur != null && steps < 60; steps++)
                     {
-                        steps++;
-                        string s = GetSelectionFromPatternOwner(cur);
-                        if (!string.IsNullOrWhiteSpace(s)) return s;
-                        try
+                        if (found.Length == 0)
                         {
-                            if (!cur.Current.BoundingRectangle.IsEmpty && cur.Current.ProcessId == root.Current.ProcessId)
-                            {
-                                // Continue walking even outside focus chain; bounded by depth.
-                            }
-                            cur = TreeWalker.RawViewWalker.GetParent(cur);
+                            string b, a;
+                            string s = GetSelectionFromPatternOwner(cur, out b, out a);
+                            if (!string.IsNullOrWhiteSpace(s)) { found = s; fb = b; fa = a; }
                         }
-                        catch { break; }
+                        if (cur.Current.NativeWindowHandle == unchecked((int)hwnd.ToInt64()))
+                        {
+                            if (found.Length == 0) break;
+                            before = fb;
+                            after = fa;
+                            return found;
+                        }
+                        cur = TreeWalker.RawViewWalker.GetParent(cur);
                     }
                 }
                 catch { }
 
                 AutomationElement doc = GetBestDocumentElement(root, false);
-                string docSel = GetSelectionFromPatternOwner(doc);
+                string docSel = GetSelectionFromPatternOwner(doc, out before, out after);
                 if (!string.IsNullOrWhiteSpace(docSel)) return docSel;
-                return GetSelectionFromPatternOwner(root);
+                return GetSelectionFromPatternOwner(root, out before, out after);
             }
             catch
             {
@@ -734,7 +839,7 @@ namespace DoubaoBookmarkTool
             return s.Length <= n ? s : s.Substring(0, n);
         }
 
-        public static BookmarkData CaptureLive(IntPtr hwnd, string fallbackText, ScrollSnapshot fallbackScroll)
+        public static BookmarkData CaptureLive(IntPtr hwnd, string fallbackText, ScrollSnapshot fallbackScroll, string fallbackBefore, string fallbackAfter)
         {
             BookmarkData data = new BookmarkData();
             data.TargetHandle = hwnd.ToInt64();
@@ -742,22 +847,29 @@ namespace DoubaoBookmarkTool
             data.TargetWindowTitle = Native.GetTitle(hwnd);
             data.CreatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
-            string live = SampleSelection(hwnd);
+            if (!Native.IsDoubaoWindow(hwnd)) return data;
+            string before, after;
+            string live = SampleSelection(hwnd, out before, out after);
             ScrollSnapshot nowScroll = ReadScrollSnapshot(hwnd);
             if (!string.IsNullOrWhiteSpace(live))
             {
                 data.SelectedText = live;
+                data.ContextBefore = before;
+                data.ContextAfter = after;
                 data.Scroll = nowScroll;
             }
             else
             {
                 data.SelectedText = fallbackText ?? "";
+                data.ContextBefore = fallbackBefore;
+                data.ContextAfter = fallbackAfter;
                 data.Scroll = (fallbackScroll != null && fallbackScroll.Valid) ? fallbackScroll : nowScroll;
             }
 
             if (data.Scroll == null) data.Scroll = new ScrollSnapshot { Valid = false };
             data.Candidates = BuildCandidates(data.SelectedText);
             data.Preview = MakePreview(data.SelectedText, 24);
+            data.FillAnchors();
             return data;
         }
 
@@ -772,6 +884,7 @@ namespace DoubaoBookmarkTool
             data.Scroll = ReadScrollSnapshot(hwnd);
             data.Candidates = BuildCandidates(data.SelectedText);
             data.Preview = MakePreview(data.SelectedText, 24);
+            data.FillAnchors();
             return data;
         }
 
@@ -783,167 +896,6 @@ namespace DoubaoBookmarkTool
             return p.Length <= len ? p : p.Substring(0, len) + "…";
         }
 
-        private static TextPatternRange FindRangeOnPattern(TextPattern tp, List<string> candidates)
-        {
-            if (tp == null || candidates == null) return null;
-            int tried = 0;
-            foreach (string cand in candidates)
-            {
-                if (string.IsNullOrWhiteSpace(cand)) continue;
-                tried++;
-                if (tried > 6) break;
-                try
-                {
-                    TextPatternRange r = tp.DocumentRange.FindText(cand, false, true);
-                    if (r != null)
-                    {
-                        string got = SafeGetText(r, 600);
-                        if (!string.IsNullOrWhiteSpace(got)) return r;
-                    }
-                }
-                catch
-                {
-                }
-            }
-            return null;
-        }
-
-        private static bool TrySelectText(IntPtr hwnd, BookmarkData data, bool forceRefreshDoc, out string detail)
-        {
-            detail = "";
-            try
-            {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                AutomationElement doc = GetBestDocumentElement(root, forceRefreshDoc);
-                if (doc == null)
-                {
-                    detail = "no_document_textpattern";
-                    return false;
-                }
-                object obj;
-                if (!doc.TryGetCurrentPattern(TextPattern.Pattern, out obj) || obj == null)
-                {
-                    detail = "doc_no_textpattern";
-                    return false;
-                }
-                TextPatternRange range = FindRangeOnPattern((TextPattern)obj, data.Candidates);
-                if (range == null)
-                {
-                    detail = "range_not_found";
-                    return false;
-                }
-
-                Native.BringToFront(hwnd);
-                range.Select();
-                Thread.Sleep(140);
-
-                // If selection range reports coordinates and is still off screen, nudge main scroll toward it.
-                try
-                {
-                    System.Windows.Rect[] rects = range.GetBoundingRectangles();
-                    ScrollHolder sh = GetMainScrollHolder(root, true);
-                    if (rects != null && rects.Length >= 1 && sh != null)
-                    {
-                        double top = rects[0].Top;
-                        double bottom = rects[0].Bottom;
-                        double vpTop = sh.Rect.Top;
-                        double vpBottom = sh.Rect.Bottom;
-                        if (bottom < vpTop + 10 || top > vpBottom - 30)
-                        {
-                            ScrollSnapshot cur = ReadScrollSnapshotFromHolder(sh);
-                            if (cur.Valid)
-                            {
-                                double newTop = cur.ScrollTopPx + (top - vpTop) - cur.ViewHeight * 0.28;
-                                SetScrollTopPx(sh, Math.Max(0, newTop));
-                                Thread.Sleep(100);
-                                range = FindRangeOnPattern((TextPattern)obj, data.Candidates);
-                                if (range != null) range.Select();
-                            }
-                        }
-                    }
-                }
-                catch { }
-
-                detail = "findtext_select";
-                return true;
-            }
-            catch (Exception ex)
-            {
-                detail = ex.GetType().Name;
-                return false;
-            }
-        }
-
-        private static bool TryScrollItemByVisibleText(IntPtr hwnd, BookmarkData data, out string detail)
-        {
-            detail = "";
-            try
-            {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                Condition cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text);
-                AutomationElementCollection items = root.FindAll(TreeScope.Descendants, cond);
-                int limit = Math.Min(items.Count, 700);
-                ScrollHolder sh = GetMainScrollHolder(root, false);
-                for (int i = 0; i < limit; i++)
-                {
-                    AutomationElement el = items[i];
-                    string name;
-                    System.Windows.Rect rc;
-                    try
-                    {
-                        name = el.Current.Name;
-                        rc = el.Current.BoundingRectangle;
-                    }
-                    catch { continue; }
-                    if (string.IsNullOrEmpty(name)) continue;
-
-                    bool hit = false;
-                    int checkCount = Math.Min(data.Candidates.Count, 3);
-                    for (int c = 0; c < checkCount; c++)
-                    {
-                        string cand = data.Candidates[c];
-                        if (cand.Length >= 4 && name.IndexOf(cand, StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            hit = true;
-                            break;
-                        }
-                    }
-                    if (!hit) continue;
-
-                    Native.BringToFront(hwnd);
-                    object sipObj;
-                    bool usedScrollItem = false;
-                    if (el.TryGetCurrentPattern(ScrollItemPattern.Pattern, out sipObj) && sipObj != null)
-                    {
-                        try
-                        {
-                            ((ScrollItemPattern)sipObj).ScrollIntoView();
-                            usedScrollItem = true;
-                        }
-                        catch { }
-                    }
-
-                    if (!usedScrollItem && sh != null && rc.Height > 0)
-                    {
-                        ScrollSnapshot cur = ReadScrollSnapshotFromHolder(sh);
-                        if (cur.Valid && (rc.Top < sh.Rect.Top || rc.Top > sh.Rect.Bottom - 50))
-                        {
-                            double newTop = cur.ScrollTopPx + (rc.Top - sh.Rect.Top) - cur.ViewHeight * 0.25;
-                            SetScrollTopPx(sh, Math.Max(0, newTop));
-                        }
-                    }
-                    detail = usedScrollItem ? "visible_scrollitem" : "visible_rect_adjust";
-                    return true;
-                }
-                detail = "visible_text_not_found(" + items.Count + ")";
-            }
-            catch (Exception ex)
-            {
-                detail = ex.GetType().Name;
-            }
-            return false;
-        }
-
         private class MatchHit
         {
             public TextPatternRange Range;
@@ -951,48 +903,6 @@ namespace DoubaoBookmarkTool
             public System.Windows.Rect Rect;
         }
 
-
-        private static string NormalizeKey(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            StringBuilder sb = new StringBuilder(s.Length);
-            foreach (char c in s)
-            {
-                if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
-            }
-            return sb.ToString();
-        }
-
-        private static List<string> BuildShortKeys(string text)
-        {
-            List<string> raw = new List<string>();
-            string[] lines = (text ?? "").Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string line in lines)
-            {
-                string n = NormalizeKey(line);
-                if (n.Length >= 12)
-                {
-                    raw.Add(n.Substring(0, 12));
-                    raw.Add(n.Substring(n.Length - 12, 12));
-                }
-                else if (n.Length >= 6)
-                {
-                    raw.Add(n);
-                }
-            }
-            if (raw.Count == 0)
-            {
-                string n = NormalizeKey(text);
-                if (n.Length >= 4) raw.Add(TrimLen(n, 12));
-            }
-            List<string> result = new List<string>();
-            foreach (string r in raw)
-            {
-                if (!result.Contains(r)) result.Add(r);
-                if (result.Count >= 8) break;
-            }
-            return result;
-        }
 
         private static bool GetBounds(IntPtr hwnd, out double left, out double top, out double width, out double height)
         {
@@ -1115,7 +1025,7 @@ namespace DoubaoBookmarkTool
             // Pure Chinese runs never contain quotes, CR/LF, spaces or markdown punctuation,
             // so FindText matches within a single DOM text node very fast.
             List<string> runs = new List<string>();
-            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, "[\u4e00-\u9fff]{5,}"))
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, "[\u4e00-\u9fff]{3,}"))
             {
                 runs.Add(m.Value);
             }
@@ -1143,6 +1053,14 @@ namespace DoubaoBookmarkTool
                 if (!keys.Contains(tail) && keys.Count < 4) keys.Add(tail);
             }
 
+            // 短的单行内容：整句本身作为首选 key。
+            string whole = text.Trim();
+            if (whole.Length >= 3 && whole.Length <= 30 && whole.IndexOf('\n') < 0)
+            {
+                keys.Remove(whole);
+                keys.Insert(0, whole);
+            }
+
             // Non-Chinese text (English/numbers): extract clean alphanumeric tokens.
             if (keys.Count == 0)
             {
@@ -1160,14 +1078,14 @@ namespace DoubaoBookmarkTool
                     string clean = System.Text.RegularExpressions.Regex.Replace(c, @"^[^A-Za-z0-9\u4e00-\u9fff]+|[^A-Za-z0-9\u4e00-\u9fff]+$", "");
                     clean = clean.Replace("\r", " ").Replace("\n", " ").Trim();
                     if (clean.Length > 20) clean = clean.Substring(0, 20);
-                    if (clean.Length >= 4 && !keys.Contains(clean)) keys.Add(clean);
+                    if (clean.Length >= 3 && !keys.Contains(clean)) keys.Add(clean);
                     if (keys.Count >= 3) break;
                 }
             }
             return keys;
         }
 
-        private static MatchHit FindVisibleNamedFast(AutomationElement root, IntPtr hwnd, List<string> shortKeys, out MatchHit offscreenHint)
+        private static MatchHit FindVisibleNamedFast(AutomationElement root, IntPtr hwnd, BookmarkData data, out MatchHit offscreenHint)
         {
             offscreenHint = null;
             double wl, wt, ww, wh;
@@ -1184,15 +1102,10 @@ namespace DoubaoBookmarkTool
                     try
                     {
                         string name = items[i].Current.Name;
-                        if (string.IsNullOrEmpty(name) || name.Length < 4) continue;
+                        if (string.IsNullOrEmpty(name) || name.Length < 3) continue;
                         System.Windows.Rect rc = items[i].Current.BoundingRectangle;
                         if (!IsRectInMainView(rc, wl, wt, ww, wh)) continue;
-                        string nk = NormalizeKey(name);
-                        bool ok = false;
-                        for (int k = 0; k < shortKeys.Count; k++)
-                        {
-                            if (nk.Contains(shortKeys[k])) { ok = true; break; }
-                        }
+                        bool ok = IsVerified(Norm(name), data);
                         if (ok)
                         {
                             double area = rc.Width * rc.Height;
@@ -1204,6 +1117,72 @@ namespace DoubaoBookmarkTool
                 return best;
             }
             catch { return null; }
+        }
+
+        private const int ShortLen = 8;
+
+        // 长文本：完整原文必须原样出现；短文本：连同前后文一起匹配。
+        private static bool IsVerified(string foundNorm, BookmarkData data)
+        {
+            string full = Norm(data.SelectedText);
+            if (full.Length == 0) return false;
+            if (full.Length < ShortLen) full = (data.ContextBefore ?? "") + full + (data.ContextAfter ?? "");
+            return foundNorm.IndexOf(full, StringComparison.Ordinal) >= 0;
+        }
+
+        private static TextPatternRange Expand(TextPatternRange range, int before, int after)
+        {
+            TextPatternRange w = range.Clone();
+            w.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -before);
+            w.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, after);
+            return w;
+        }
+
+        // 在核对窗口里用“首锚点 + 尾锚点”圈出与原文完全一致的那一段。
+        private static TextPatternRange Narrow(TextPatternRange window, BookmarkData data)
+        {
+            string text = data.SelectedText.Trim();
+            string[] lines = text.Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            string head = TrimLen(lines[0], 10);
+            string last = lines[lines.Length - 1].Trim();
+            string tail = last.Length <= 10 ? last : last.Substring(last.Length - 10);
+            string full = Norm(text);
+            TextPatternRange search = window.Clone();
+            for (int i = 0; i < 8; i++)
+            {
+                TextPatternRange h = search.FindText(head, false, true);
+                if (h == null) break;
+                TextPatternRange rest = window.Clone();
+                rest.MoveEndpointByRange(TextPatternRangeEndpoint.Start, h, TextPatternRangeEndpoint.Start);
+                TextPatternRange t = rest.FindText(tail, false, true);
+                if (t != null)
+                {
+                    TextPatternRange m = h.Clone();
+                    m.MoveEndpointByRange(TextPatternRangeEndpoint.End, t, TextPatternRangeEndpoint.End);
+                    if (Norm(SafeGetText(m, text.Length + 200)) == full
+                        && (full.Length >= ShortLen || IsVerified(Norm(SafeGetText(Expand(m, 12, 12), 100)), data))) return m;
+                }
+                search.MoveEndpointByRange(TextPatternRangeEndpoint.Start, h, TextPatternRangeEndpoint.End);
+            }
+            return null;
+        }
+
+        private static bool VerifyHit(TextPatternRange hit, string key, BookmarkData data, out TextPatternRange matched)
+        {
+            matched = null;
+            try
+            {
+                string text = data.SelectedText;
+                int at = text.IndexOf(key, StringComparison.OrdinalIgnoreCase);
+                int pad = 40 + text.Length / 5;
+                int before = (at >= 0 ? at : text.Length) + pad;
+                int after = (at >= 0 ? Math.Max(0, text.Length - at - key.Length) : text.Length) + pad;
+                TextPatternRange window = Expand(hit, before, after);
+                if (!IsVerified(Norm(SafeGetText(window, before + after + key.Length + 200)), data)) return false;
+                matched = Narrow(window, data) ?? hit;
+                return true;
+            }
+            catch { return false; }
         }
 
         private static MatchHit FindVisibleTarget(AutomationElement root, IntPtr hwnd, BookmarkData data, List<AutomationElement> owners, List<string> findKeys, out MatchHit offscreenHint, out bool ownersBroken)
@@ -1229,12 +1208,22 @@ namespace DoubaoBookmarkTool
                         if (string.IsNullOrEmpty(key)) continue;
                         try
                         {
-                            TextPatternRange r = tp.DocumentRange.FindText(key, false, true);
-                            if (r == null) continue;
-                            bool anyFound;
-                            System.Windows.Rect rc = PickVisibleRect(r.GetBoundingRectangles(), wl, wt, ww, wh, out anyFound);
-                            if (anyFound) return new MatchHit { Range = r, Rect = rc };
-                            if (hint == null) hint = new MatchHit { Range = r, Rect = rc };
+                            // FindText 只给第一处：不符就从它后面继续找下一处。
+                            TextPatternRange search = tp.DocumentRange;
+                            for (int n = 0; n < 25; n++)
+                            {
+                                TextPatternRange r = search.FindText(key, false, true);
+                                if (r == null) break;
+                                TextPatternRange matched;
+                                if (VerifyHit(r, key, data, out matched))
+                                {
+                                    bool anyFound;
+                                    System.Windows.Rect rc = PickVisibleRect(matched.GetBoundingRectangles(), wl, wt, ww, wh, out anyFound);
+                                    if (anyFound) return new MatchHit { Range = matched, Rect = rc };
+                                    if (hint == null) hint = new MatchHit { Range = matched, Rect = rc };
+                                }
+                                search.MoveEndpointByRange(TextPatternRangeEndpoint.Start, r, TextPatternRangeEndpoint.End);
+                            }
                         }
                         catch { }
                     }
@@ -1250,7 +1239,7 @@ namespace DoubaoBookmarkTool
 
             if (owners.Count == 0)
             {
-                return FindVisibleNamedFast(root, hwnd, BuildShortKeys(data.SelectedText), out offscreenHint);
+                return FindVisibleNamedFast(root, hwnd, data, out offscreenHint);
             }
             return null;
         }
@@ -1280,10 +1269,6 @@ namespace DoubaoBookmarkTool
                     }
                 }
             }
-            if (list.Count == 0)
-            {
-                list.Add(new Native.POINT { X = (int)(wl + ww * 0.36), Y = (int)(wt + wh * 0.43) });
-            }
             return list;
         }
 
@@ -1293,57 +1278,6 @@ namespace DoubaoBookmarkTool
             Native.POINT pt = points[pointIdx % points.Count];
             Native.SetCursorPos(pt.X, pt.Y);
             Native.mouse_event(0x0800, 0, 0, delta, UIntPtr.Zero);
-        }
-
-        private static string GetViewSignature(AutomationElement root, List<AutomationElement> owners, IntPtr hwnd)
-        {
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < owners.Count && i < 3; i++)
-            {
-                try
-                {
-                    object obj;
-                    if (!owners[i].TryGetCurrentPattern(TextPattern.Pattern, out obj) || obj == null) continue;
-                    TextPatternRange[] vis = ((TextPattern)obj).GetVisibleRanges();
-                    if (vis != null)
-                    {
-                        for (int j = 0; j < Math.Min(vis.Length, 8); j++)
-                        {
-                            string t = NormalizeKey(SafeGetText(vis[j], 80));
-                            System.Windows.Rect[] rs = vis[j].GetBoundingRectangles();
-                            double top = (rs != null && rs.Length > 0) ? Math.Round(rs[0].Top) : 0;
-                            sb.Append(t).Append('@').Append(top).Append(';');
-                        }
-                    }
-                }
-                catch { }
-            }
-            if (sb.Length >= 10) return sb.ToString(0, Math.Min(300, sb.Length));
-
-            // Fallback signature from visible element names and positions.
-            try
-            {
-                double wl, wt, ww, wh;
-                GetBounds(hwnd, out wl, out wt, out ww, out wh);
-                Condition cond = new PropertyCondition(AutomationElement.IsOffscreenProperty, false);
-                AutomationElementCollection items = root.FindAll(TreeScope.Descendants, cond);
-                int limit = Math.Min(items.Count, 120);
-                for (int i = 0; i < limit && sb.Length < 400; i++)
-                {
-                    try
-                    {
-                        string n = items[i].Current.Name;
-                        System.Windows.Rect r = items[i].Current.BoundingRectangle;
-                        if (!string.IsNullOrEmpty(n) && n.Length >= 4 && IsRectInMainView(r, wl, wt, ww, wh))
-                        {
-                            sb.Append(n.Substring(0, Math.Min(24, n.Length))).Append('@').Append(Math.Round(r.Top)).Append(';');
-                        }
-                    }
-                    catch { }
-                }
-            }
-            catch { }
-            return sb.ToString();
         }
 
         private static byte[] CaptureStrip(IntPtr hwnd)
@@ -1418,9 +1352,36 @@ namespace DoubaoBookmarkTool
 
                 MatchHit oh2; bool ob2;
                 MatchHit next = FindVisibleTarget(root, hwnd, data, owners, findKeys, out oh2, out ob2);
-                if (next != null) cur = next;
+                if (next == null)
+                {
+                    // 滚过头了：退回去，且不再沿用旧坐标。
+                    SendWheelAt(hwnd, -delta, points, ref pointIdx);
+                    Thread.Sleep(150);
+                    return FindVisibleTarget(root, hwnd, data, owners, findKeys, out oh2, out ob2);
+                }
+                cur = next;
             }
             return cur;
+        }
+
+        // 连续两次读到同一位置，才认为滚动停稳。
+        private static MatchHit FindStable(AutomationElement root, IntPtr hwnd, BookmarkData data, List<AutomationElement> owners, List<string> findKeys)
+        {
+            MatchHit hint;
+            bool broken;
+            for (int i = 0; i < 5; i++)
+            {
+                MatchHit a = FindVisibleTarget(root, hwnd, data, owners, findKeys, out hint, out broken);
+                Thread.Sleep(80);
+                MatchHit b = FindVisibleTarget(root, hwnd, data, owners, findKeys, out hint, out broken);
+                if (a != null && b != null && Math.Abs(a.Rect.Top - b.Rect.Top) <= 3 && Math.Abs(a.Rect.Left - b.Rect.Left) <= 3) return b;
+            }
+            return null;
+        }
+
+        private static bool IsTargetActive(IntPtr hwnd)
+        {
+            return Native.IsDoubaoWindow(hwnd) && Native.GetPid(Native.GetForegroundWindow()) == Native.GetPid(hwnd);
         }
 
         public static JumpResult Jump(BookmarkData data, Action<string> progress)
@@ -1442,29 +1403,37 @@ namespace DoubaoBookmarkTool
             }
 
             IntPtr hwnd = new IntPtr(data.TargetHandle);
-            bool hwndOk = hwnd != IntPtr.Zero && Native.IsWindow(hwnd) && hwnd != widgetHwnd;
-            if (!hwndOk && widgetHwnd != IntPtr.Zero)
+            if (hwnd == widgetHwnd || !Native.IsDoubaoWindow(hwnd))
             {
-                IntPtr alt = Native.PickDefaultTarget();
-                if (alt != IntPtr.Zero && alt != widgetHwnd && Native.IsWindow(alt) && Native.IsLikelyDoubaoWindow(alt))
+                IntPtr alt = widgetHwnd != IntPtr.Zero ? Native.PickDefaultTarget() : IntPtr.Zero;
+                if (alt == widgetHwnd || !Native.IsDoubaoWindow(alt))
                 {
-                    hwnd = alt;
-                    data.TargetHandle = hwnd.ToInt64();
-                    data.Scroll = new ScrollSnapshot { Valid = false };
+                    res.Message = "没找到豆包窗口，请打开豆包后再按 F9";
+                    res.Detail = "window_gone";
+                    return res;
                 }
-            }
-            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd) || hwnd == widgetHwnd)
-            {
-                res.Success = false;
-                res.Message = "原窗口已失效，请切回豆包重新按 F8 记一次";
-                res.Detail = "window_gone";
-                return res;
+                hwnd = alt;
+                data.TargetHandle = hwnd.ToInt64();
+                data.TargetProcessId = Native.GetPid(hwnd);
+                data.Scroll = new ScrollSnapshot { Valid = false };
             }
 
             Native.POINT origCursor;
             bool gotCursor = Native.GetCursorPos(out origCursor);
             Native.BringToFront(hwnd);
-            Thread.Sleep(60);
+            double wl = 0, wt = 0, ww = 0, wh = 0;
+            bool ready = false;
+            for (int i = 0; i < 20 && !ready; i++)
+            {
+                Thread.Sleep(60);
+                ready = !Native.IsIconic(hwnd) && GetBounds(hwnd, out wl, out wt, out ww, out wh) && IsTargetActive(hwnd);
+            }
+            if (!ready)
+            {
+                res.Message = "没能切到豆包窗口（或窗口尺寸无效），请点一下豆包再按 F9";
+                res.Detail = "window_not_ready";
+                return res;
+            }
 
             AutomationElement root;
             try { root = AutomationElement.FromHandle(hwnd); }
@@ -1480,8 +1449,12 @@ namespace DoubaoBookmarkTool
             List<AutomationElement> owners = CollectTextOwners(root);
             List<Native.POINT> wheelPoints = FindWheelPoints(hwnd);
             int pointIdx = 0;
-            double wl, wt, ww, wh;
-            GetBounds(hwnd, out wl, out wt, out ww, out wh);
+            if (findKeys.Count == 0 || wheelPoints.Count == 0)
+            {
+                res.Message = findKeys.Count == 0 ? "内容太短，建议选完整一句重新记" : "豆包窗口尺寸无效，请还原窗口后再试";
+                res.Detail = "no_keys_or_points";
+                return res;
+            }
 
             ScrollSnapshot orig = data.Scroll != null ? data.Scroll : new ScrollSnapshot { Valid = false };
             MatchHit offHint;
@@ -1533,6 +1506,12 @@ namespace DoubaoBookmarkTool
 
                 while (hit == null && totalSteps < 320 && sw.ElapsedMilliseconds < 18000)
                 {
+                    if (!IsTargetActive(hwnd))
+                    {
+                        res.Message = "豆包失去焦点，已停止翻找（避免滚到别的软件）";
+                        res.Detail = "focus_lost";
+                        return res;
+                    }
                     totalSteps++;
                     Native.POINT pt = wheelPoints[pointIdx % wheelPoints.Count];
                     Native.SetCursorPos(pt.X, pt.Y);
@@ -1583,51 +1562,42 @@ namespace DoubaoBookmarkTool
 
             if (hit != null)
             {
-                hit = PositionComfortably(root, hwnd, data, owners, findKeys, hit, wheelPoints, ref pointIdx);
+                PositionComfortably(root, hwnd, data, owners, findKeys, hit, wheelPoints, ref pointIdx);
 
                 bool selectedOk = false;
-                if (hit != null && hit.Range != null)
+                MatchHit fresh = FindStable(root, hwnd, data, owners, findKeys);
+                if (fresh != null && fresh.Range != null)
                 {
-                    try
-                    {
-                        hit.Range.Select();
-                        Thread.Sleep(80);
-                        selectedOk = true;
-                    }
-                    catch { selectedOk = false; }
-
-                    MatchHit oh; bool ob;
-                    MatchHit after = FindVisibleTarget(root, hwnd, data, owners, findKeys, out oh, out ob);
-                    if (after != null)
-                    {
-                        hit = after;
-                        if (hit.Rect.Top < wt + 32 || hit.Rect.Bottom > wt + wh * 0.78)
-                            hit = PositionComfortably(root, hwnd, data, owners, findKeys, hit, wheelPoints, ref pointIdx);
-                    }
-
+                    try { fresh.Range.Select(); selectedOk = true; }
+                    catch { }
+                    Thread.Sleep(150);
+                    fresh = FindStable(root, hwnd, data, owners, findKeys); // Select 可能又滚动了
                 }
 
-                if (hit != null)
+                if (fresh != null && IsTargetActive(hwnd) && GetBounds(hwnd, out wl, out wt, out ww, out wh))
                 {
-                    double left = Math.Max(hit.Rect.Left, wl + 4);
-                    double width = hit.Rect.Width;
+                    double left = Math.Max(fresh.Rect.Left, wl + 4);
+                    double width = fresh.Rect.Width;
                     if (width > ww * 0.85 || width < 20) width = ww * 0.68;
                     if (left + width > wl + ww - 8) width = Math.Max(40, wl + ww - 8 - left);
-                    double height = Math.Min(Math.Max(hit.Rect.Height, 28), 170);
-
                     res.FrameLeft = left;
-                    res.FrameTop = hit.Rect.Top;
+                    res.FrameTop = fresh.Rect.Top;
                     res.FrameWidth = width;
-                    res.FrameHeight = height;
+                    res.FrameHeight = Math.Min(Math.Max(fresh.Rect.Height, 28), 170);
                     res.Success = true;
                     res.FoundText = true;
                     res.Highlighted = selectedOk;
-                    res.Message = selectedOk ? "已跳回定位" : "已回到定位，看亮框";
-                    res.Detail = "sweep_verified select=" + selectedOk + " steps=" + totalSteps + " switches=" + directionSwitches + " " + switchLog + "stepDelta=" + stepDelta + " ms=" + sw.ElapsedMilliseconds;
-                    LogLine(res.Detail + " preview=" + data.Preview);
-                    RestoreCursorIfNeeded(origCursor, gotCursor, widgetHwnd, wheelPoints);
-                    return res;
+                    res.Message = "已跳回定位";
                 }
+                else
+                {
+                    res.FoundText = true;
+                    res.Message = "找到过原文，但拿不到最新位置，没画框；请再按一次 F9";
+                }
+                res.Detail = "sweep found=" + res.Success + " steps=" + totalSteps + " switches=" + directionSwitches + " " + switchLog + "stepDelta=" + stepDelta + " ms=" + sw.ElapsedMilliseconds;
+                LogLine(res.Detail);
+                RestoreCursorIfNeeded(origCursor, gotCursor, widgetHwnd, wheelPoints);
+                return res;
             }
             if (orig.Valid)
             {
@@ -1636,9 +1606,8 @@ namespace DoubaoBookmarkTool
                     ScrollHolder sh = GetMainScrollHolder(root, true);
                     if (SetScrollTopPx(sh, orig.ScrollTopPx))
                     {
-                        res.Success = true;
                         res.UsedScrollRestore = true;
-                        res.Message = "已回到原来的滚动位置";
+                        res.Message = "没找到完整原文，只回到了原滚动位置附近";
                         res.Detail = "fallback_pixel_restore steps=" + totalSteps + " ms=" + sw.ElapsedMilliseconds;
                         LogLine(res.Detail);
                         RestoreCursorIfNeeded(origCursor, gotCursor, widgetHwnd, wheelPoints);
@@ -1649,7 +1618,7 @@ namespace DoubaoBookmarkTool
             }
 
             res.Success = false;
-            res.Message = "翻到底/顶也没找到这段（定位还在，靠近一点再按一次）";
+            res.Message = "没找到完整匹配的原文（定位还在，靠近一点再按一次）";
             res.Detail = "sweep_failed steps=" + totalSteps + " switches=" + directionSwitches + " " + switchLog + "owners=" + owners.Count + " keys=" + findKeys.Count + " key0=" + (findKeys.Count > 0 ? findKeys[0] : "") + " ms=" + sw.ElapsedMilliseconds;
             LogLine(res.Detail + " preview=" + data.Preview);
             RestoreCursorIfNeeded(origCursor, gotCursor, widgetHwnd, wheelPoints);
@@ -1724,6 +1693,12 @@ namespace DoubaoBookmarkTool
         private ScrollSnapshot _liveSelScroll = null;
         private BookmarkData _bookmark = null;
 
+        private IntPtr _liveSelHwnd = IntPtr.Zero;
+        private string _liveSelBefore = "";
+        private string _liveSelAfter = "";
+        private IntPtr _lastExternalFg = IntPtr.Zero;
+        private const double CacheSeconds = 8;
+
         private int _sampleBusy = 0;
         private int _bookmarkBusy = 0;
         private int _jumpBusy = 0;
@@ -1791,6 +1766,7 @@ namespace DoubaoBookmarkTool
             lblStatus = new Label();
             lblStatus.Location = new Point(12, 53);
             lblStatus.Size = new Size(370, 32);
+            lblStatus.AutoEllipsis = true;
             lblStatus.ForeColor = Color.FromArgb(17, 24, 39);
             lblStatus.Text = "选中一段话，按 F8 新增一个定位";
             this.Controls.Add(lblStatus);
@@ -1830,10 +1806,11 @@ namespace DoubaoBookmarkTool
             };
 
             chkLockDoubao = new CheckBox();
-            chkLockDoubao.Text = "只跟随豆包窗口（按住标题文字可拖动）";
+            chkLockDoubao.Text = "仅记录豆包窗口内容（按住标题文字可拖动）";
             chkLockDoubao.Location = new Point(14, 164);
             chkLockDoubao.Size = new Size(350, 22);
             chkLockDoubao.Checked = true;
+            chkLockDoubao.Enabled = false;
             chkLockDoubao.ForeColor = Color.FromArgb(107, 114, 128);
             this.Controls.Add(chkLockDoubao);
         }
@@ -1904,7 +1881,7 @@ namespace DoubaoBookmarkTool
 
         private void UpdateTargetLabel()
         {
-            if (_targetHwnd == IntPtr.Zero || !Native.IsWindow(_targetHwnd))
+            if (!Native.IsDoubaoWindow(_targetHwnd))
             {
                 lblTarget.Text = "目标窗口：未找到（切到豆包后会自动找到）";
                 return;
@@ -1920,38 +1897,47 @@ namespace DoubaoBookmarkTool
             lblTarget.Text = "目标窗口：" + (title.Length > 0 ? title : proc) + "（点按钮不影响）";
         }
 
+        private void ClearLiveSelection()
+        {
+            _liveSelText = "";
+            _liveSelBefore = "";
+            _liveSelAfter = "";
+            _liveSelScroll = null;
+            _liveSelHwnd = IntPtr.Zero;
+            _liveSelTime = DateTime.MinValue;
+        }
+
         private void OnTimerTick(object sender, EventArgs e)
         {
             _tickCount++;
             IntPtr fg = Native.GetForegroundWindow();
-            bool fgIsOther = fg != IntPtr.Zero && fg != this.Handle && Native.IsWindowVisible(fg);
+            bool external = fg != IntPtr.Zero && Native.GetPid(fg) != Process.GetCurrentProcess().Id
+                && Native.IsWindowVisible(fg) && !Native.IsShellWindow(fg);
 
-            if (fgIsOther && (_tickCount % 1 == 0))
+            if (external)
             {
-                if (!chkLockDoubao.Checked || Native.IsLikelyDoubaoWindow(fg))
-                {
-                    if (fg != _targetHwnd) SetTarget(fg);
-                }
+                _lastExternalFg = fg;
+                if (!Native.IsDoubaoWindow(fg)) ClearLiveSelection();
+                else if (fg != _targetHwnd) SetTarget(fg);
             }
 
-            if (_targetHwnd == IntPtr.Zero || !Native.IsWindow(_targetHwnd))
+            if (!Native.IsDoubaoWindow(_targetHwnd))
             {
-                IntPtr h = Native.PickDefaultTarget();
-                if (h != IntPtr.Zero) SetTarget(h);
+                if (_liveSelHwnd == _targetHwnd) ClearLiveSelection();
+                SetTarget(Native.PickDefaultTarget());
             }
 
-            // Cache live selection while user is still in target app so clicking our button never loses selection.
-            if (fgIsOther && fg == _targetHwnd && Thread.VolatileRead(ref _sampleBusy) == 0 && Thread.VolatileRead(ref _bookmarkBusy) == 0)
+            if (external && fg == _targetHwnd && Thread.VolatileRead(ref _sampleBusy) == 0 && Thread.VolatileRead(ref _bookmarkBusy) == 0 && Thread.VolatileRead(ref _jumpBusy) == 0)
             {
                 IntPtr sampleHwnd = _targetHwnd;
                 Thread.VolatileWrite(ref _sampleBusy, 1);
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    string sel = "";
+                    string sel = "", before = "", after = "";
                     ScrollSnapshot sc = null;
                     try
                     {
-                        sel = Engine.SampleSelection(sampleHwnd);
+                        sel = Engine.SampleSelection(sampleHwnd, out before, out after);
                         if (!string.IsNullOrWhiteSpace(sel)) sc = Engine.ReadScrollSnapshot(sampleHwnd);
                     }
                     catch { }
@@ -1959,14 +1945,18 @@ namespace DoubaoBookmarkTool
                     {
                         this.BeginInvoke((MethodInvoker)delegate
                         {
-                            if (!string.IsNullOrWhiteSpace(sel))
+                            if (!string.IsNullOrWhiteSpace(sel) && _lastExternalFg == sampleHwnd)
                             {
-                                if (_liveSelText != sel)
-                                {
-                                    _liveSelText = sel;
-                                    _liveSelScroll = sc;
-                                }
+                                _liveSelText = sel;
+                                _liveSelBefore = before;
+                                _liveSelAfter = after;
+                                _liveSelScroll = sc;
+                                _liveSelHwnd = sampleHwnd;
                                 _liveSelTime = DateTime.Now;
+                            }
+                            else if (Native.GetForegroundWindow() == sampleHwnd)
+                            {
+                                ClearLiveSelection(); // 用户已取消选择
                             }
                             Thread.VolatileWrite(ref _sampleBusy, 0);
                         });
@@ -1983,7 +1973,11 @@ namespace DoubaoBookmarkTool
         {
             _bookmarks = BookmarkStore.Load();
             RefreshBookmarkCombo(_bookmarks.Count > 0 ? _bookmarks[0].Id : null);
-            if (_bookmarks.Count > 0)
+            if (BookmarkStore.LoadWarning.Length > 0)
+            {
+                ShowError(BookmarkStore.LoadWarning);
+            }
+            else if (_bookmarks.Count > 0)
             {
                 lblStatus.ForeColor = Color.FromArgb(5, 122, 85);
                 lblStatus.Text = "已恢复上次保存的 " + _bookmarks.Count + " 个定位，选中后按 F9 即可跳回";
@@ -2065,20 +2059,31 @@ namespace DoubaoBookmarkTool
         private void AddBookmarkToList(BookmarkData data)
         {
             if (string.IsNullOrEmpty(data.Id)) data.Id = Guid.NewGuid().ToString("N");
-            for (int i = _bookmarks.Count - 1; i >= 0; i--)
+            List<BookmarkData> next = new List<BookmarkData>(_bookmarks);
+            next.RemoveAll(delegate(BookmarkData old)
             {
-                BookmarkData old = _bookmarks[i];
-                if (old != null && old.TargetHandle == data.TargetHandle && old.SelectedText == data.SelectedText)
-                {
-                    _bookmarks.RemoveAt(i);
-                }
+                return old != null && old.SelectedText == data.SelectedText
+                    && (old.ContextBefore ?? "") == (data.ContextBefore ?? "") && (old.ContextAfter ?? "") == (data.ContextAfter ?? "");
+            });
+            next.Insert(0, data);
+            while (next.Count > BookmarkStore.MaxItems) next.RemoveAt(next.Count - 1);
+            string error;
+            if (!BookmarkStore.Save(next, out error))
+            {
+                ShowError("保存失败，未记住：" + error);
+                return;
             }
-            _bookmarks.Insert(0, data);
-            while (_bookmarks.Count > BookmarkStore.MaxItems) _bookmarks.RemoveAt(_bookmarks.Count - 1);
-            BookmarkStore.Save(_bookmarks);
+            _bookmarks = next;
             RefreshBookmarkCombo(data.Id);
             lblStatus.ForeColor = Color.FromArgb(5, 122, 85);
             lblStatus.Text = "已记住（共 " + _bookmarks.Count + " 个定位）" + data.Preview;
+            Engine.LogLine("bookmark saved len=" + data.SelectedText.Length + " count=" + _bookmarks.Count);
+        }
+
+        private void ShowError(string message)
+        {
+            lblStatus.ForeColor = Color.FromArgb(185, 28, 28);
+            lblStatus.Text = message;
         }
 
         private void DeleteSelectedBookmark()
@@ -2089,17 +2094,18 @@ namespace DoubaoBookmarkTool
                 lblStatus.Text = "现在没有可删除的定位";
                 return;
             }
-            int oldIndex = cmbBookmarks.SelectedIndex;
-            if (oldIndex < 0) oldIndex = 0;
+            int oldIndex = Math.Max(0, cmbBookmarks.SelectedIndex);
             string oldId = _bookmark.Id;
-            _bookmarks.RemoveAll(delegate(BookmarkData b) { return b != null && b.Id == oldId; });
-            BookmarkStore.Save(_bookmarks);
-            string nextId = null;
-            if (_bookmarks.Count > 0)
+            List<BookmarkData> next = new List<BookmarkData>(_bookmarks);
+            next.RemoveAll(delegate(BookmarkData b) { return b != null && b.Id == oldId; });
+            string error;
+            if (!BookmarkStore.Save(next, out error))
             {
-                int nextIdx = Math.Min(oldIndex, _bookmarks.Count - 1);
-                nextId = _bookmarks[nextIdx].Id;
+                ShowError("删除失败：" + error);
+                return;
             }
+            _bookmarks = next;
+            string nextId = next.Count > 0 ? next[Math.Min(oldIndex, next.Count - 1)].Id : null;
             RefreshBookmarkCombo(nextId);
             lblStatus.ForeColor = Color.FromArgb(75, 85, 99);
             lblStatus.Text = "已删除该定位，剩余 " + _bookmarks.Count + " 个";
@@ -2108,41 +2114,32 @@ namespace DoubaoBookmarkTool
         private void StartBookmark(bool fromButtonClick)
         {
             if (Thread.VolatileRead(ref _bookmarkBusy) == 1) return;
-            IntPtr hwnd = _targetHwnd;
-            if (!fromButtonClick)
+            IntPtr fg = Native.GetForegroundWindow();
+            // 点按钮时前台是小助手自己，用点击前最后一个外部窗口判断。
+            bool selfFg = Native.GetPid(fg) == Process.GetCurrentProcess().Id;
+            IntPtr hwnd = (fromButtonClick || selfFg) ? _lastExternalFg : fg;
+            if (!Native.IsDoubaoWindow(hwnd))
             {
-                IntPtr fg = Native.GetForegroundWindow();
-                if (fg != IntPtr.Zero && fg != this.Handle && (!chkLockDoubao.Checked || Native.IsLikelyDoubaoWindow(fg)))
-                {
-                    hwnd = fg;
-                    SetTarget(fg);
-                }
-            }
-            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd))
-            {
-                IntPtr h = Native.PickDefaultTarget();
-                if (h != IntPtr.Zero)
-                {
-                    hwnd = h;
-                    SetTarget(h);
-                }
-            }
-            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd))
-            {
-                lblStatus.Text = "没找到豆包窗口，先打开豆包再试";
+                ClearLiveSelection();
+                ShowError("没有保存：请先切到豆包、选中文字，再按 F8");
                 return;
             }
+            SetTarget(hwnd);
 
-            string fallbackText = (DateTime.Now - _liveSelTime).TotalSeconds < 30 ? _liveSelText : "";
-            ScrollSnapshot fallbackScroll = (DateTime.Now - _liveSelTime).TotalSeconds < 30 ? _liveSelScroll : null;
+            bool cacheOk = _liveSelHwnd == hwnd && (DateTime.Now - _liveSelTime).TotalSeconds < CacheSeconds;
+            string fallbackText = cacheOk ? _liveSelText : "";
+            string fallbackBefore = cacheOk ? _liveSelBefore : "";
+            string fallbackAfter = cacheOk ? _liveSelAfter : "";
+            ScrollSnapshot fallbackScroll = cacheOk ? _liveSelScroll : null;
 
             Thread.VolatileWrite(ref _bookmarkBusy, 1);
+            lblStatus.ForeColor = Color.FromArgb(37, 99, 235);
             lblStatus.Text = "正在记住你选的文字…";
             ThreadPool.QueueUserWorkItem(delegate
             {
                 BookmarkData data = null;
                 string err = "";
-                try { data = Engine.CaptureLive(hwnd, fallbackText, fallbackScroll); }
+                try { data = Engine.CaptureLive(hwnd, fallbackText, fallbackScroll, fallbackBefore, fallbackAfter); }
                 catch (Exception ex) { err = ex.Message; }
 
                 try
@@ -2150,16 +2147,12 @@ namespace DoubaoBookmarkTool
                     this.BeginInvoke((MethodInvoker)delegate
                     {
                         Thread.VolatileWrite(ref _bookmarkBusy, 0);
-                        if (data != null && !string.IsNullOrWhiteSpace(data.SelectedText))
-                        {
-                            AddBookmarkToList(data);
-                            Engine.LogLine("bookmark saved len=" + data.SelectedText.Length + " count=" + _bookmarks.Count + " scrollValid=" + (data.Scroll != null && data.Scroll.Valid));
-                        }
+                        if (data == null || string.IsNullOrWhiteSpace(data.SelectedText))
+                            ShowError(err.Length == 0 ? "没读到选中文字，请重新选中后再按 F8" : "读取失败：" + err);
+                        else if (Engine.Norm(data.SelectedText).Length < 3)
+                            ShowError("内容太短，没有保存；建议选完整一句");
                         else
-                        {
-                            lblStatus.ForeColor = Color.FromArgb(185, 28, 28);
-                            lblStatus.Text = string.IsNullOrEmpty(err) ? "没读到选中文字，请重新选中后再按 F8" : "读取失败：" + err;
-                        }
+                            AddBookmarkToList(data);
                     });
                 }
                 catch { Thread.VolatileWrite(ref _bookmarkBusy, 0); }
@@ -2355,7 +2348,7 @@ namespace DoubaoBookmarkTool
                 if (mode == "--cli-capture" && args.Length >= 3)
                 {
                     IntPtr hwnd = new IntPtr(long.Parse(args[1]));
-                    BookmarkData data = Engine.CaptureLive(hwnd, "", null);
+                    BookmarkData data = Engine.CaptureLive(hwnd, "", null, "", "");
                     WriteJson(args[2], data);
                     return string.IsNullOrEmpty(data.SelectedText) ? 2 : 0;
                 }
@@ -2392,7 +2385,7 @@ namespace DoubaoBookmarkTool
                         { "viewSize", sc.ViewSize },
                         { "viewHeight", sc.ViewHeight },
                         { "scrollTopPx", sc.ScrollTopPx },
-                        { "isDoubaoLike", Native.IsLikelyDoubaoWindow(hwnd) }
+                        { "isDoubaoLike", Native.IsDoubaoWindow(hwnd) }
                     });
                     return 0;
                 }
